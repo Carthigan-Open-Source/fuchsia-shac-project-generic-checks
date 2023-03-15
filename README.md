@@ -1,5 +1,5 @@
-Fuchsia Open Source Template Repository
+shac generic checks
 =======================================
 
-This repository is a template that we will use when creating new open source
-repositories for Fuchsia.
+This repository contains common generic (non-project-specific) checks for
+[shac](https://fuchsia.googlesource.com/shac-project/shac).
