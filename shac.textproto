@@ -1,0 +1,8 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# commit.changed_files(), commit.read_file(), and meta.old_content() were added
+# in shac 0.1.69.
+min_shac_version: "0.1.69"
+allow_network: False
