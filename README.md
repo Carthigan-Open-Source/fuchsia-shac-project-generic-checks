@@ -58,11 +58,11 @@ load("@generic-checks//ifttt.star", "ifttt")
 
 shac.register_check(ifttt)
 
-# Or, to emit warnings instead of errors for unchanged targets:
-shac.register_check(ifttt.with_args(level = "warning"))
+# Or, to emit warnings instead of errors for unchanged targets, or exclude paths:
+shac.register_check(ifttt.with_args(level = "warning", glob = ["**", "!/third_party/**"]))
 ```
 
-Developers can suppress unchanged-target findings for a commit by adding
+Developers can skip the check for a commit (including directive syntax errors,
+such as incompatible upstream directives in vendored files) by adding
 `NO_IFTTT=<reason>` in the commit message's git trailer/footer block or in its
-own paragraph after a blank line. Directive syntax errors are still reported as
-errors.
+own paragraph after a blank line.

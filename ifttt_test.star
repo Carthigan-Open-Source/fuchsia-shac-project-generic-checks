@@ -485,7 +485,7 @@ def test_stacked_commits_opt_out_and_uncommitted():
                 files = {"a.txt": testing.file(content = v2, old_content = v1)},
             ),
             # Middle commit: opted out with NO_IFTTT= footer (including optional
-            # space after '='), while syntax errors are still reported.
+            # space after '=').
             testing.commit(
                 hash = "bbbb2222bbbb2222",
                 message = "Opted out\n\nNO_IFTTT= docs only",
@@ -511,20 +511,23 @@ def test_stacked_commits_opt_out_and_uncommitted():
     asserts.eq(res.findings[2].filepath, "")
     asserts.contains(res.findings[2].message, "Commit aaaa1111aaaa (Bottom commit) — a.txt:3:")
 
-    # NO_IFTTT= footer suppresses missing targets but still catches syntax errors.
+    # NO_IFTTT= footer skips the entire commit, including directive syntax
+    # errors (e.g. upstream vendored files with incompatible ThenChange URLs).
     res_syntax = testing.run(
         ifttt,
-        files = {"bad.txt": "# LINT.IfChange\n"},
+        files = {"bad.txt": "# LINT.IfChange\n# LINT.ThenChange(https://example.com/foo)\n"},
         commits = [
             testing.commit(
                 hash = "eeee5555eeee5555",
-                message = "Bad syntax\n\nNO_IFTTT=skip targets only",
-                files = {"bad.txt": testing.file(content = "# LINT.IfChange\n", action = "A")},
+                message = "Bad syntax\n\nNO_IFTTT=Ignore incompatible IFTTT comments in third-party code.",
+                files = {"bad.txt": testing.file(
+                    content = "# LINT.IfChange\n# LINT.ThenChange(https://example.com/foo)\n",
+                    action = "A",
+                )},
             ),
         ],
     )
-    asserts.eq(len(res_syntax.findings), 1)
-    asserts.eq(res_syntax.findings[0].message, "error: unclosed LINT.IfChange block")
+    asserts.eq(res_syntax.findings, ())
 
     # File deleted later in the stack (absent from all_files) falls back to a
     # patchset-level finding even for HEAD.
@@ -1128,3 +1131,50 @@ def test_copied_file_treated_as_new():
         ],
     )
     asserts.eq(res_copy.findings, ())
+
+def test_glob_exclusion():
+    bad_vendor = "# LINT.IfChange\nx = 1\n# LINT.ThenChange(https://example.com/upstream)\n"
+    old_first_party = "# LINT.IfChange\na = 1\n# LINT.ThenChange(//vendor/foo.bzl)\n"
+    new_first_party = "# LINT.IfChange\na = 2\n# LINT.ThenChange(//vendor/foo.bzl)\n"
+    check = ifttt.with_args(glob = ["**", "!/vendor/**"])
+
+    # Excluded vendored files with incompatible directives produce no findings,
+    # and changing them still satisfies ThenChange targets from checked files.
+    res_ok = testing.run(
+        check,
+        files = {
+            "vendor/foo.bzl": bad_vendor,
+            "src/a.py": new_first_party,
+        },
+        commits = [
+            testing.commit(
+                hash = "1111",
+                message = "Uprev vendor and update caller",
+                files = {
+                    "vendor/foo.bzl": testing.file(content = bad_vendor, action = "A"),
+                    "src/a.py": testing.file(content = new_first_party, old_content = old_first_party),
+                },
+            ),
+        ],
+    )
+    asserts.eq(res_ok.findings, ())
+
+    # Non-excluded files are still checked when their target did not change.
+    res_miss = testing.run(
+        check,
+        files = {
+            "src/a.py": new_first_party,
+        },
+        commits = [
+            testing.commit(
+                hash = "2222",
+                message = "Update caller only",
+                files = {
+                    "src/a.py": testing.file(content = new_first_party, old_content = old_first_party),
+                },
+            ),
+        ],
+    )
+    asserts.eq(len(res_miss.findings), 1)
+    asserts.eq(res_miss.findings[0].filepath, "src/a.py")
+    asserts.eq(res_miss.findings[0].line, 3)

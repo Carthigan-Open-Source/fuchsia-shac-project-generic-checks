@@ -744,13 +744,17 @@ def _emit_commit_finding(ctx, commit, finding, level, can_emit_inline):
         message = prefix + finding.message,
     )
 
-def _ifttt(ctx, level = "error"):
+def _ifttt(ctx, level = "error", glob = None):
     """Enforces LINT.IfChange / LINT.ThenChange blocks on every unsubmitted commit.
 
     Args:
       ctx: A ctx instance.
       level: The level of findings to emit for blocks whose targets did not
         change. Directive syntax errors are always emitted as errors.
+      glob: Optional glob string or list of glob strings passed to
+        `commit.changed_files(glob = glob)` to select which files are parsed for
+        IFTTT directives. Excluded files still count as changed when referenced
+        as targets by non-excluded files.
     """
     if level not in ("notice", "warning", "error"):
         fail("invalid level %r; expected 'notice', 'warning', or 'error'" % level)
@@ -768,20 +772,22 @@ def _ifttt(ctx, level = "error"):
             head_hash = c.hash
 
     for commit in commits:
-        if commit.is_merge:
+        if commit.is_merge or _has_no_ifttt_opt_out(ctx, commit.message):
             continue
         changed_files = commit.changed_files(include_deleted = True)
         if not changed_files:
             continue
 
-        opted_out = _has_no_ifttt_opt_out(ctx, commit.message)
+        files_to_check = (
+            commit.changed_files(glob = glob, include_deleted = True) if glob != None else changed_files
+        )
         changed_paths = set(changed_files)
         opaque_paths = set()
         regions = []
         syntax_findings = []
         target_findings = []
 
-        for path, meta in changed_files.items():
+        for path, meta in files_to_check.items():
             if meta.action == "D":
                 opaque_paths.add(path)
                 continue
@@ -795,34 +801,33 @@ def _ifttt(ctx, level = "error"):
             regions.extend(file_regions)
             syntax_findings.extend(file_findings)
 
-        if not opted_out:
-            changed_labels = set()
-            for region in regions:
-                if region["label"] and (region["has_changes"] or not region["pre_existing"]):
-                    changed_labels.add((region["file"], region["label"]))
+        changed_labels = set()
+        for region in regions:
+            if region["label"] and (region["has_changes"] or not region["pre_existing"]):
+                changed_labels.add((region["file"], region["label"]))
 
-            for region in regions:
-                if not region["has_changes"]:
-                    continue
-                missing = _targets_missing_changes(region, changed_paths, opaque_paths, changed_labels)
-                if not missing:
-                    continue
-                if region["op"] == _OP_OR:
-                    target_clause = "at least one of these targets: " + ", ".join(missing)
-                elif len(missing) == 1:
-                    target_clause = missing[0]
-                else:
-                    target_clause = "these targets: " + ", ".join(missing)
-                target_findings.append(struct(
-                    message = (
-                        "Changes in the preceding block may need to be reflected in %s. " +
-                        "If this does not apply, add 'NO_IFTTT=some reason...' to your commit message"
-                    ) % target_clause,
-                    filepath = region["file"],
-                    line = region["ends_at"],
-                    col = 1,
-                    end_col = region["ending_line_len"] + 1,
-                ))
+        for region in regions:
+            if not region["has_changes"]:
+                continue
+            missing = _targets_missing_changes(region, changed_paths, opaque_paths, changed_labels)
+            if not missing:
+                continue
+            if region["op"] == _OP_OR:
+                target_clause = "at least one of these targets: " + ", ".join(missing)
+            elif len(missing) == 1:
+                target_clause = missing[0]
+            else:
+                target_clause = "these targets: " + ", ".join(missing)
+            target_findings.append(struct(
+                message = (
+                    "Changes in the preceding block may need to be reflected in %s. " +
+                    "If this does not apply, add 'NO_IFTTT=some reason...' to your commit message"
+                ) % target_clause,
+                filepath = region["file"],
+                line = region["ends_at"],
+                col = 1,
+                end_col = region["ending_line_len"] + 1,
+            ))
 
         if (syntax_findings or target_findings) and all_files == None:
             all_files = set(ctx.scm.all_files())
