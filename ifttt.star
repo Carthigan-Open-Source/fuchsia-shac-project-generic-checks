@@ -18,8 +18,10 @@ without requiring anything else to change.
 
 Checks every unsubmitted commit independently (plus uncommitted changes,
 skipping merge commits), so stacked CLs and per-commit `NO_IFTTT=<reason>`
-opt-outs are enforced accurately. Register the check in the shac.star at the
-root of the repository so targets anywhere in the repo are visible.
+opt-outs are enforced accurately. Newly added or modified `ThenChange` target
+paths are also verified to exist in the repository at that commit. Register the
+check in the shac.star at the root of the repository so targets anywhere in the
+repo are visible.
 """
 
 _CLOSE_FOR_UNKNOWN_REGION_MSG = "error: found LINT.ThenChange with missing LINT.IfChange"
@@ -374,6 +376,7 @@ def _parse_regions(ctx, filepath, content):
                     "file": filepath,
                     "label": label,
                     "targets": [],
+                    "new_targets": [],
                     "op": None,
                     "has_changes": False,
                     "pre_existing": False,
@@ -608,28 +611,45 @@ def _align_regions(ctx, rem_old, rem_new):
 
     return pairs
 
+def _record_matched_region(path, old_r, new_r, is_rename):
+    new_r["pre_existing"] = True
+    new_r["has_changes"] = old_r["body"] != new_r["body"]
+    old_paths = set([
+        _resolve_path(path, t.path)
+        for t in old_r["targets"]
+        if not (is_rename and t.path and not t.path.startswith("/"))
+    ])
+    new_r["new_targets"] = [t for t in new_r["targets"] if _resolve_path(path, t.path) not in old_paths]
+
 def _mark_changed_regions(ctx, path, meta, regions):
-    """Populates `pre_existing` and `has_changes` on each parsed region.
+    """Populates `pre_existing`, `has_changes`, and `new_targets` on each region.
 
     Uses meta.affected_lines(changed_only = True) as a fast path when no
     directive markers moved and every block has added/modified body lines;
     otherwise aligns all blocks against meta.old_content() to handle pure
-    deletions, re-indentation, relabeling, hunk sliding, and syntax fixes.
+    deletions, re-indentation, relabeling, hunk sliding, syntax fixes, and
+    newly added or modified ThenChange targets.
     """
-    if not regions or meta.action in ("A", "C"):
+    if not regions:
+        return
+    if meta.action in ("A", "C"):
+        for r in regions:
+            r["new_targets"] = list(r["targets"])
         return
 
-    changed_lines = set([num for num, _ in meta.affected_lines(changed_only = True)])
-    fast_ok = True
-    for r in regions:
-        marker_changed = (
-            r["declared_at"] in changed_lines or
-            any([n in changed_lines for n in range(r["then_start"], r["ends_at"] + 1)])
-        )
-        body_added = any([n in changed_lines for n in range(r["declared_at"] + 1, r["then_start"])])
-        if marker_changed or not body_added:
-            fast_ok = False
-            break
+    is_rename = meta.action == "R"
+    fast_ok = not is_rename
+    if fast_ok:
+        changed_lines = set([num for num, _ in meta.affected_lines(changed_only = True)])
+        for r in regions:
+            marker_changed = (
+                r["declared_at"] in changed_lines or
+                any([n in changed_lines for n in range(r["then_start"], r["ends_at"] + 1)])
+            )
+            body_added = any([n in changed_lines for n in range(r["declared_at"] + 1, r["then_start"])])
+            if marker_changed or not body_added:
+                fast_ok = False
+                break
     if fast_ok:
         for r in regions:
             r["pre_existing"] = True
@@ -637,33 +657,33 @@ def _mark_changed_regions(ctx, path, meta, regions):
         return
 
     old_raw = meta.old_content()
-    if old_raw == None or 0 in old_raw:
-        return
+    old_regions = []
+    if old_raw != None and 0 not in old_raw:
+        old_regions, _ = _parse_regions(ctx, path, str(old_raw))
 
-    old_regions, _ = _parse_regions(ctx, path, str(old_raw))
-    if not old_regions:
-        return
+    if old_regions:
+        old_by_label = {}
+        for idx, old_r in enumerate(old_regions):
+            if old_r["label"] and old_r["label"] not in old_by_label:
+                old_by_label[old_r["label"]] = idx
 
-    old_by_label = {}
-    for idx, old_r in enumerate(old_regions):
-        if old_r["label"] and old_r["label"] not in old_by_label:
-            old_by_label[old_r["label"]] = idx
+        matched_old = set()
+        rem_new = []
+        for r in regions:
+            if r["label"] and r["label"] in old_by_label:
+                oi = old_by_label[r["label"]]
+                matched_old.add(oi)
+                _record_matched_region(path, old_regions[oi], r, is_rename)
+            else:
+                rem_new.append(r)
 
-    matched_old = set()
-    rem_new = []
+        rem_old = [old_r for idx, old_r in enumerate(old_regions) if idx not in matched_old]
+        for old_r, new_r in _align_regions(ctx, rem_old, rem_new):
+            _record_matched_region(path, old_r, new_r, is_rename)
+
     for r in regions:
-        if r["label"] and r["label"] in old_by_label:
-            oi = old_by_label[r["label"]]
-            matched_old.add(oi)
-            r["pre_existing"] = True
-            r["has_changes"] = old_regions[oi]["body"] != r["body"]
-        else:
-            rem_new.append(r)
-
-    rem_old = [old_r for idx, old_r in enumerate(old_regions) if idx not in matched_old]
-    for old_r, new_r in _align_regions(ctx, rem_old, rem_new):
-        new_r["pre_existing"] = True
-        new_r["has_changes"] = old_r["body"] != new_r["body"]
+        if not r["pre_existing"]:
+            r["new_targets"] = list(r["targets"])
 
 def _has_no_ifttt_opt_out(ctx, message):
     """Returns True if message contains NO_IFTTT=<reason> as a paragraph or trailer."""
@@ -750,7 +770,8 @@ def _ifttt(ctx, level = "error", glob = None):
     Args:
       ctx: A ctx instance.
       level: The level of findings to emit for blocks whose targets did not
-        change. Directive syntax errors are always emitted as errors.
+        change or whose newly added/modified target paths do not exist.
+        Directive syntax errors are always emitted as errors.
       glob: Optional glob string or list of glob strings passed to
         `commit.changed_files(glob = glob)` to select which files are parsed for
         IFTTT directives. Excluded files still count as changed when referenced
@@ -763,23 +784,32 @@ def _ifttt(ctx, level = "error", glob = None):
         return
 
     all_files = None
+
+    # Tracks whether paths existed before newer commits already visited in this
+    # newest-first walk, so stacked commits check target existence against their
+    # own tree rather than the final working tree.
+    later_state = {}
     uncommitted_paths = set()
     head_hash = ""
     for c in commits:
         if c.hash == "":
-            uncommitted_paths = set(c.changed_files(include_deleted = True))
+            uncommitted_paths = set(c.changed_files(include_deleted = True, include_symlinks = True))
         elif not head_hash:
             head_hash = c.hash
 
     for commit in commits:
-        if commit.is_merge or _has_no_ifttt_opt_out(ctx, commit.message):
+        if commit.is_merge:
             continue
-        changed_files = commit.changed_files(include_deleted = True)
+        changed_files = commit.changed_files(include_deleted = True, include_symlinks = True)
         if not changed_files:
+            continue
+        if _has_no_ifttt_opt_out(ctx, commit.message):
+            for p, m in changed_files.items():
+                later_state[p] = m.action not in ("A", "C", "R")
             continue
 
         files_to_check = (
-            commit.changed_files(glob = glob, include_deleted = True) if glob != None else changed_files
+            commit.changed_files(glob = glob, include_deleted = True) if glob != None else commit.changed_files(include_deleted = True)
         )
         changed_paths = set(changed_files)
         opaque_paths = set()
@@ -801,15 +831,47 @@ def _ifttt(ctx, level = "error", glob = None):
             regions.extend(file_regions)
             syntax_findings.extend(file_findings)
 
+        nonexistent_by_region = {}
+        for idx, region in enumerate(regions):
+            if not region["new_targets"]:
+                continue
+            seen_missing = set()
+            for target in region["new_targets"]:
+                target_path = _resolve_path(region["file"], target.path)
+                if target_path in seen_missing:
+                    continue
+                if target_path in changed_files:
+                    exists = changed_files[target_path].action != "D"
+                elif target_path in later_state:
+                    exists = later_state[target_path]
+                else:
+                    if all_files == None:
+                        all_files = set(ctx.scm.all_files(include_symlinks = True))
+                    exists = target_path in all_files
+                if not exists:
+                    seen_missing.add(target_path)
+                    target_findings.append(struct(
+                        message = "LINT.ThenChange target /%s does not exist in this repository" % target_path,
+                        filepath = region["file"],
+                        line = region["ends_at"],
+                        col = 1,
+                        end_col = region["ending_line_len"] + 1,
+                    ))
+            if seen_missing:
+                nonexistent_by_region[idx] = seen_missing
+
         changed_labels = set()
         for region in regions:
             if region["label"] and (region["has_changes"] or not region["pre_existing"]):
                 changed_labels.add((region["file"], region["label"]))
 
-        for region in regions:
+        for idx, region in enumerate(regions):
             if not region["has_changes"]:
                 continue
             missing = _targets_missing_changes(region, changed_paths, opaque_paths, changed_labels)
+            if idx in nonexistent_by_region:
+                nonexistent = nonexistent_by_region[idx]
+                missing = [m for m in missing if m[1:].split(":")[0] not in nonexistent]
             if not missing:
                 continue
             if region["op"] == _OP_OR:
@@ -830,7 +892,7 @@ def _ifttt(ctx, level = "error", glob = None):
             ))
 
         if (syntax_findings or target_findings) and all_files == None:
-            all_files = set(ctx.scm.all_files())
+            all_files = set(ctx.scm.all_files(include_symlinks = True))
 
         for finding_level, group in [("error", syntax_findings), (level, target_findings)]:
             for finding in group:
@@ -842,5 +904,8 @@ def _ifttt(ctx, level = "error", glob = None):
                     )
                 )
                 _emit_commit_finding(ctx, commit, finding, finding_level, can_inline)
+
+        for p, m in changed_files.items():
+            later_state[p] = m.action not in ("A", "C", "R")
 
 ifttt = shac.check(_ifttt)

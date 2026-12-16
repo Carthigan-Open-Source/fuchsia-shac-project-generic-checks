@@ -344,7 +344,7 @@ def test_pure_deletion_and_preexisting_semantics():
     # Newly added LINT.IfChange block (not pre-existing) should not fire.
     res_new = testing.run(
         ifttt,
-        files = {"a.txt": old_del},
+        files = {"a.txt": old_del, "b.txt": "x\n"},
         commits = [
             testing.commit(
                 hash = "1111222233334444",
@@ -377,7 +377,7 @@ def test_pure_deletion_and_preexisting_semantics():
     new_collapse = "# LINT.IfChange\nline1\n# LINT.ThenChange(c.txt)\n"
     res_collapse = testing.run(
         ifttt,
-        files = {"a.txt": new_collapse},
+        files = {"a.txt": new_collapse, "c.txt": "x\n"},
         commits = [
             testing.commit(
                 hash = "1111222233334444",
@@ -393,7 +393,7 @@ def test_pure_deletion_and_preexisting_semantics():
     new_del_and_then = "# LINT.IfChange\nline1\n# LINT.ThenChange(c.txt)\n"
     res_del_and_then = testing.run(
         ifttt,
-        files = {"a.txt": new_del_and_then},
+        files = {"a.txt": new_del_and_then, "c.txt": "x\n"},
         commits = [
             testing.commit(
                 hash = "1111222233334444",
@@ -438,7 +438,7 @@ def test_pure_deletion_and_preexisting_semantics():
     # must treat the block as newly added rather than firing on it.
     res_bin_to_text = testing.run(
         ifttt,
-        files = {"data.txt": old_del},
+        files = {"data.txt": old_del, "b.txt": "x\n"},
         commits = [
             testing.commit(
                 hash = "1111222233334444",
@@ -453,7 +453,7 @@ def test_pure_deletion_and_preexisting_semantics():
     edited_then = old_del.replace("b.txt", "c.txt")
     res_then = testing.run(
         ifttt,
-        files = {"a.txt": edited_then},
+        files = {"a.txt": edited_then, "c.txt": "x\n"},
         commits = [
             testing.commit(
                 hash = "1111222233334444",
@@ -636,7 +636,7 @@ def test_syntax_and_typo_errors_without_code_or_prose_false_positives():
     for snippet, want in cases:
         res = testing.run(
             ifttt,
-            files = {"bad.txt": snippet},
+            files = {"bad.txt": snippet, "b.txt": "x\n"},
             commits = [
                 testing.commit(
                     hash = "1111222233334444",
@@ -1029,7 +1029,7 @@ def test_alignment_target_normalization_cascade_and_reorder():
     )
     res_cascade = testing.run(
         ifttt,
-        files = {"a.cc": new_cascade},
+        files = {"a.cc": new_cascade, "t4.txt": "x\n"},
         commits = [
             testing.commit(
                 hash = "2222",
@@ -1118,7 +1118,7 @@ def test_copied_file_treated_as_new():
     new_ref = "# LINT.IfChange\nref = 2\n# LINT.ThenChange(copy.txt:lbl)\n"
     res_copy = testing.run(
         ifttt,
-        files = {"copy.txt": new_copy, "ref.txt": new_ref},
+        files = {"copy.txt": new_copy, "ref.txt": new_ref, "other.txt": "x\n"},
         commits = [
             testing.commit(
                 hash = "5555",
@@ -1178,3 +1178,272 @@ def test_glob_exclusion():
     asserts.eq(len(res_miss.findings), 1)
     asserts.eq(res_miss.findings[0].filepath, "src/a.py")
     asserts.eq(res_miss.findings[0].line, 3)
+
+def test_target_existence():
+    # Brand-new block with a non-existent target (such as a wrong repo prefix
+    # or typo) fails immediately, even though the block itself is new.
+    new_bad = (
+        "# LINT.IfChange\n" +
+        "val = 1\n" +
+        "# LINT.ThenChange(//wrong/prefix/b.txt, missing.txt:a, missing.txt:b)\n"
+    )
+    res_new_bad = testing.run(
+        ifttt,
+        files = {"dir/a.txt": new_bad},
+        commits = [
+            testing.commit(
+                hash = "1111",
+                message = "Add block with missing targets",
+                files = {"dir/a.txt": testing.file(content = new_bad, action = "A")},
+            ),
+        ],
+    )
+    asserts.eq(
+        [(f.filepath, f.line, f.level, f.message) for f in res_new_bad.findings],
+        [
+            (
+                "dir/a.txt",
+                3,
+                "error",
+                "LINT.ThenChange target /wrong/prefix/b.txt does not exist in this repository",
+            ),
+            (
+                "dir/a.txt",
+                3,
+                "error",
+                "LINT.ThenChange target /dir/missing.txt does not exist in this repository",
+            ),
+        ],
+    )
+
+    # Brand-new block targeting an existing untouched file, a file added in the
+    # same commit, and a same-file label all pass.
+    new_good = (
+        "# LINT.IfChange(lbl)\n" +
+        "val = 1\n" +
+        "# LINT.ThenChange(existing.txt, added.txt, :lbl)\n"
+    )
+    res_new_good = testing.run(
+        ifttt,
+        files = {
+            "a.txt": new_good,
+            "existing.txt": "x\n",
+            "added.txt": "y\n",
+        },
+        commits = [
+            testing.commit(
+                hash = "1112",
+                message = "Add block with valid targets",
+                files = {
+                    "a.txt": testing.file(content = new_good, action = "A"),
+                    "added.txt": testing.file(content = "y\n", action = "A"),
+                },
+            ),
+        ],
+    )
+    asserts.eq(res_new_good.findings, ())
+
+    # Editing an existing ThenChange to introduce a non-existent target fails,
+    # while leaving a pre-existing non-existent (e.g. cross-repo) target intact
+    # when editing unrelated lines does not fire.
+    old_preexisting = (
+        "header = 1\n" +
+        "# LINT.IfChange\n" +
+        "val = 1\n" +
+        "# LINT.ThenChange(//other-repo/foo.txt)\n"
+    )
+    new_unrelated = old_preexisting.replace("header = 1", "header = 2")
+    res_unrelated = testing.run(
+        ifttt,
+        files = {"a.txt": new_unrelated},
+        commits = [
+            testing.commit(
+                hash = "1113",
+                message = "Edit unrelated line",
+                files = {"a.txt": testing.file(content = new_unrelated, old_content = old_preexisting)},
+            ),
+        ],
+    )
+    asserts.eq(res_unrelated.findings, ())
+
+    new_added_bad_target = old_preexisting.replace(
+        "//other-repo/foo.txt",
+        "//other-repo/foo.txt, //typo.txt",
+    )
+    res_added_bad_target = testing.run(
+        ifttt,
+        files = {"a.txt": new_added_bad_target},
+        commits = [
+            testing.commit(
+                hash = "1114",
+                message = "Add typo target to existing ThenChange",
+                files = {"a.txt": testing.file(content = new_added_bad_target, old_content = old_preexisting)},
+            ),
+        ],
+    )
+    asserts.eq(
+        [(f.filepath, f.line, f.message) for f in res_added_bad_target.findings],
+        [
+            (
+                "a.txt",
+                4,
+                "LINT.ThenChange target /typo.txt does not exist in this repository",
+            ),
+        ],
+    )
+
+    # Deleting a target in the same commit that adds a ThenChange to it fails.
+    new_to_deleted = "# LINT.IfChange\nval = 1\n# LINT.ThenChange(gone.txt)\n"
+    res_deleted = testing.run(
+        ifttt,
+        files = {"a.txt": new_to_deleted},
+        commits = [
+            testing.commit(
+                hash = "1115",
+                message = "Point ThenChange at deleted file",
+                files = {
+                    "a.txt": testing.file(content = new_to_deleted, action = "A"),
+                    "gone.txt": testing.file(action = "D"),
+                },
+            ),
+        ],
+    )
+    asserts.eq(len(res_deleted.findings), 1)
+    asserts.eq(res_deleted.findings[0].line, 3)
+
+    # NO_IFTTT= skips non-existent target errors for intentional cross-repo refs.
+    res_opt_out = testing.run(
+        ifttt,
+        files = {"dir/a.txt": new_bad},
+        commits = [
+            testing.commit(
+                hash = "1116",
+                message = "Add cross-repo ThenChange\n\nNO_IFTTT=target lives in another repo",
+                files = {"dir/a.txt": testing.file(content = new_bad, action = "A")},
+            ),
+        ],
+    )
+    asserts.eq(res_opt_out.findings, ())
+
+    # Stacked commits:
+    # 1) Commit 1 adds a.txt -> b.txt where b.txt already existed before the
+    #    stack; commit 2 deletes b.txt and removes the ThenChange. Commit 1
+    #    passes because b.txt existed in commit 1.
+    c1_a = "# LINT.IfChange\nval = 1\n# LINT.ThenChange(b.txt)\n"
+    c2_a = "val = 1\n"
+    res_stack_del = testing.run(
+        ifttt,
+        files = {"a.txt": c2_a},
+        commits = [
+            testing.commit(
+                hash = "2222",
+                message = "Remove b.txt and IFTTT",
+                files = {
+                    "a.txt": testing.file(content = c2_a, old_content = c1_a),
+                    "b.txt": testing.file(action = "D"),
+                },
+            ),
+            testing.commit(
+                hash = "1111",
+                message = "Add a.txt referencing pre-existing b.txt",
+                files = {
+                    "a.txt": testing.file(content = c1_a, action = "A"),
+                },
+            ),
+        ],
+    )
+    asserts.eq(res_stack_del.findings, ())
+
+    # 2) Commit 1 adds a.txt -> b.txt before b.txt exists; commit 2 adds b.txt.
+    #    Commit 1 fails because b.txt did not exist in commit 1.
+    res_stack_add = testing.run(
+        ifttt,
+        files = {"a.txt": c1_a, "b.txt": "x\n"},
+        commits = [
+            testing.commit(
+                hash = "2222",
+                message = "Add b.txt",
+                files = {"b.txt": testing.file(content = "x\n", action = "A")},
+            ),
+            testing.commit(
+                hash = "1111",
+                message = "Add a.txt before b.txt exists",
+                files = {"a.txt": testing.file(content = c1_a, action = "A")},
+            ),
+        ],
+    )
+    asserts.eq(len(res_stack_add.findings), 1)
+    asserts.contains(res_stack_add.findings[0].message, "Commit 1111")
+    asserts.contains(res_stack_add.findings[0].message, "/b.txt does not exist")
+
+    # Custom level applies to missing-target findings.
+    res_warn = testing.run(
+        ifttt.with_args(level = "warning"),
+        files = {"dir/a.txt": new_bad},
+        commits = [
+            testing.commit(
+                hash = "1117",
+                message = "Add block with missing targets",
+                files = {"dir/a.txt": testing.file(content = new_bad, action = "A")},
+            ),
+        ],
+    )
+    asserts.eq([f.level for f in res_warn.findings], ["warning", "warning"])
+
+    # Editing both a pre-existing block's body and its ThenChange target to a
+    # nonexistent path emits only the nonexistent-target finding (not a
+    # duplicate "may need to be reflected in" finding on the same line), while
+    # still reporting any existing unchanged targets in the same ThenChange.
+    old_both = "# LINT.IfChange(lbl)\nval = 1\n# LINT.ThenChange(existing.txt)\n"
+    new_both = "# LINT.IfChange(lbl)\nval = 2\n# LINT.ThenChange(typo.txt)\n"
+    res_both = testing.run(
+        ifttt,
+        files = {"a.txt": new_both, "existing.txt": "x\n"},
+        commits = [
+            testing.commit(
+                hash = "1118",
+                message = "Edit body and mistype target",
+                files = {"a.txt": testing.file(content = new_both, old_content = old_both)},
+            ),
+        ],
+    )
+    asserts.eq(len(res_both.findings), 1)
+    asserts.contains(res_both.findings[0].message, "/typo.txt does not exist")
+
+    new_mixed = "# LINT.IfChange(lbl)\nval = 2\n# LINT.ThenChange(existing.txt, typo.txt)\n"
+    res_mixed = testing.run(
+        ifttt,
+        files = {"a.txt": new_mixed, "existing.txt": "x\n"},
+        commits = [
+            testing.commit(
+                hash = "1118",
+                message = "Edit body and add mistyped target alongside existing target",
+                files = {"a.txt": testing.file(content = new_mixed, old_content = old_both)},
+            ),
+        ],
+    )
+    asserts.eq(
+        [f.message for f in res_mixed.findings],
+        [
+            "LINT.ThenChange target /typo.txt does not exist in this repository",
+            "Changes in the preceding block may need to be reflected in /existing.txt. " +
+            "If this does not apply, add 'NO_IFTTT=some reason...' to your commit message",
+        ],
+    )
+
+    # Moving a file across directories (action == "R") re-checks relative
+    # targets so broken relative paths are caught.
+    moved_content = "# LINT.IfChange\nval = 1\n# LINT.ThenChange(sibling.txt)\n"
+    res_moved = testing.run(
+        ifttt,
+        files = {"sub/a.txt": moved_content, "sibling.txt": "x\n"},
+        commits = [
+            testing.commit(
+                hash = "1119",
+                message = "Move a.txt into sub/",
+                files = {"sub/a.txt": testing.file(content = moved_content, old_content = moved_content, action = "R")},
+            ),
+        ],
+    )
+    asserts.eq(len(res_moved.findings), 1)
+    asserts.contains(res_moved.findings[0].message, "/sub/sibling.txt does not exist")

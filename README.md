@@ -10,8 +10,9 @@ This repository contains common generic (non-project-specific) checks for
 
 `ifttt.star` enforces `LINT.IfChange` / `LINT.ThenChange` (IfThisThenThat)
 blocks per commit: when lines inside a block change, the files or labeled
-blocks listed in its `ThenChange` comment must change in the same commit too.
-Each directive must be the only content of a comment:
+blocks listed in its `ThenChange` comment must change in the same commit too,
+and newly added or modified `ThenChange` target paths are verified to exist in
+the repository. Each directive must be the only content of a comment:
 
 ```python
 # LINT.IfChange
